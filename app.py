@@ -15,7 +15,6 @@ ROOT = Path(__file__).parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from yolo_detector import YoloDetector, COCO_NAMES, DEFAULT_GROUND_CLASSES
-from bytrack import ByTracker
 from targeting import ScreenCenterTargeter, targeter_from_config
 from overlay import draw_detections, draw_trajectories, draw_targeting_reticle, draw_hud
 
@@ -58,6 +57,54 @@ def detect_visual(frame: np.ndarray, conf_thresh: float = 0.1) -> list:
         if conf >= conf_thresh:
             dets.append([float(x1), float(y1), float(x2), float(y2), conf, 0])
     return dets
+
+
+def _iou_track(detections: list, state: dict) -> dict:
+    """Minimal stateful IoU tracker for the visual fallback mode."""
+    tracks, next_id = state["tracks"], state["next_id"]
+
+    def iou(a, b):
+        x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+        x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, x2-x1) * max(0, y2-y1)
+        ua = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
+        return inter/ua if ua > 0 else 0.0
+
+    if not tracks:
+        for det in detections:
+            tracks[next_id] = {"bbox": list(det[:4]), "conf": float(det[4]), "cls": int(det[5]), "age": 0}
+            next_id += 1
+        state["next_id"] = next_id
+        return dict(tracks)
+
+    matched_t, matched_d = set(), set()
+    for tid in list(tracks):
+        best, best_j = 0.3, -1
+        for j, det in enumerate(detections):
+            if j in matched_d:
+                continue
+            v = iou(tracks[tid]["bbox"], det[:4])
+            if v > best:
+                best, best_j = v, j
+        if best_j >= 0:
+            tracks[tid].update({"bbox": list(detections[best_j][:4]),
+                                  "conf": float(detections[best_j][4]),
+                                  "cls": int(detections[best_j][5]), "age": 0})
+            matched_t.add(tid); matched_d.add(best_j)
+
+    for tid in list(tracks):
+        if tid not in matched_t:
+            tracks[tid]["age"] += 1
+            if tracks[tid]["age"] > 15:
+                del tracks[tid]
+
+    for j, det in enumerate(detections):
+        if j not in matched_d:
+            tracks[next_id] = {"bbox": list(det[:4]), "conf": float(det[4]), "cls": int(det[5]), "age": 0}
+            next_id += 1
+
+    state["next_id"] = next_id
+    return dict(tracks)
 
 
 st.set_page_config(page_title="Ground Target Tracker", layout="wide")
@@ -242,13 +289,13 @@ with tab_run:
                     out_path, cv2.VideoWriter_fourcc(*"mp4v"), src_fps, (fw, fh)
                 )
 
-                tracker = ByTracker(fps=src_fps)
                 config = _load_config()
                 config.setdefault("targeting", {})["selection_mode"] = lock_mode
                 targeter = targeter_from_config(config, fw, fh)
 
                 class_names = yolo_det.class_names if yolo_det else COCO_NAMES
                 track_history: dict[int, list] = {}
+                _iou_state: dict = {"tracks": {}, "next_id": 1}  # for visual fallback
 
                 frame_placeholder = st.empty()
                 metrics_placeholder = st.empty()
@@ -268,13 +315,12 @@ with tab_run:
 
                     t0 = time.perf_counter()
                     if active_mode == "YOLOv8 (GPU)" and yolo_det:
-                        detections = yolo_det.detect(frame)
+                        tracks = yolo_det.detect_and_track(frame)
                     else:
                         detections = detect_visual(frame, conf_thresh)
+                        tracks = _iou_track(detections, _iou_state)
                     det_ms = (time.perf_counter() - t0) * 1000
                     total_ms += det_ms
-
-                    tracks = tracker.update(detections, (fh, fw))
 
                     for tid, t in tracks.items():
                         track_history.setdefault(tid, []).append(list(t["bbox"]))

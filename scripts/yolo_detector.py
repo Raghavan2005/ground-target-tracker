@@ -1,4 +1,4 @@
-"""YOLOv8 detector wrapper — unified detection interface for ground targets."""
+"""YOLOv8 detector + tracker — uses model.track() (stable public ultralytics API)."""
 
 from __future__ import annotations
 
@@ -26,10 +26,14 @@ DEFAULT_GROUND_CLASSES = [0, 1, 2, 3, 5, 7]
 
 class YoloDetector:
     """
-    Wraps ultralytics YOLOv8 with the same output format as the rest of the pipeline:
-    each detection is [x1, y1, x2, y2, score, class_id] in pixel coords.
+    Wraps ultralytics YOLO with two modes:
 
-    Supports .pt (PyTorch) and .engine (TensorRT) model paths.
+    - detect(frame)            → list of [x1,y1,x2,y2,score,class_id]
+    - detect_and_track(frame)  → dict {track_id: {"bbox","conf","cls","age"}}
+
+    detect_and_track() uses model.track() — the stable public ultralytics API
+    that handles ByteTrack internally, avoiding direct BYTETracker instantiation
+    whose internal API changes between releases.
     """
 
     def __init__(
@@ -62,11 +66,10 @@ class YoloDetector:
             verbose=False,
         )
 
+    # ── detection only ────────────────────────────────────────────────────────
+
     def detect(self, frame: np.ndarray) -> list[list[float]]:
-        """
-        Run detection on a BGR frame.
-        Returns list of [x1, y1, x2, y2, score, class_id].
-        """
+        """Returns list of [x1, y1, x2, y2, score, class_id]."""
         results = self.model.predict(
             frame,
             conf=self.conf,
@@ -76,26 +79,71 @@ class YoloDetector:
             device=self.device,
             verbose=False,
         )
+        return self._parse_boxes(results)
 
-        detections: list[list[float]] = []
-        if not results:
-            return detections
+    # ── detection + tracking ──────────────────────────────────────────────────
+
+    def detect_and_track(self, frame: np.ndarray) -> dict:
+        """
+        Run detection + ByteTrack via model.track() (stable ultralytics API).
+        Returns {track_id: {"bbox": [x1,y1,x2,y2], "conf": float, "cls": int, "age": int}}.
+        """
+        results = self.model.track(
+            frame,
+            conf=self.conf,
+            iou=self.iou,
+            imgsz=self.input_size,
+            classes=self.classes or None,
+            device=self.device,
+            tracker="bytetrack.yaml",
+            persist=True,         # keeps track state across frames
+            verbose=False,
+        )
+
+        tracks: dict = {}
+        if not results or results[0].boxes is None:
+            return tracks
 
         boxes = results[0].boxes
-        if boxes is None or len(boxes) == 0:
-            return detections
+        if boxes.id is None:        # no tracks assigned yet
+            return tracks
 
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
         cls_ids = boxes.cls.cpu().numpy().astype(int)
+        track_ids = boxes.id.cpu().numpy().astype(int)
 
+        for i in range(len(xyxy)):
+            x1, y1, x2, y2 = xyxy[i]
+            if (x2 - x1) < 4 or (y2 - y1) < 4:
+                continue
+            tracks[int(track_ids[i])] = {
+                "bbox": [float(x1), float(y1), float(x2), float(y2)],
+                "conf": float(confs[i]),
+                "cls": int(cls_ids[i]),
+                "age": 0,
+            }
+
+        return tracks
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    def _parse_boxes(self, results) -> list[list[float]]:
+        detections: list[list[float]] = []
+        if not results:
+            return detections
+        boxes = results[0].boxes
+        if boxes is None or len(boxes) == 0:
+            return detections
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+        cls_ids = boxes.cls.cpu().numpy().astype(int)
         for i in range(len(xyxy)):
             x1, y1, x2, y2 = xyxy[i]
             if (x2 - x1) < 4 or (y2 - y1) < 4:
                 continue
             detections.append([float(x1), float(y1), float(x2), float(y2),
                                 float(confs[i]), int(cls_ids[i])])
-
         return detections
 
     @property
@@ -107,7 +155,6 @@ class YoloDetector:
 
 
 def load_detector_from_config(config: dict) -> YoloDetector:
-    """Construct a YoloDetector from the pipeline.yaml `yolo:` section."""
     yolo_cfg = config.get("yolo", {})
     return YoloDetector(
         model_path=yolo_cfg.get("model_path", "models/yolov8n.pt"),
