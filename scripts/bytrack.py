@@ -64,6 +64,36 @@ class _SimpleTracker:
         return inter / ua if ua > 0 else 0.0
 
 
+class _DetResults:
+    """
+    Shim that makes a raw [N, 6] numpy array look like a ultralytics Results.boxes
+    object so BYTETracker.update() can access .conf, .xyxy, .cls attributes.
+    The new ultralytics API (>=8.1) passes this object directly instead of a
+    bare ndarray.
+    """
+
+    def __init__(self, dets: np.ndarray):
+        # dets: [N, 6] — x1 y1 x2 y2 conf cls
+        self._d = dets
+
+    @property
+    def conf(self) -> np.ndarray:
+        return self._d[:, 4] if len(self._d) else np.empty(0, np.float32)
+
+    @property
+    def xyxy(self) -> np.ndarray:
+        return self._d[:, :4] if len(self._d) else np.empty((0, 4), np.float32)
+
+    @property
+    def cls(self) -> np.ndarray:
+        return self._d[:, 5] if len(self._d) else np.empty(0, np.float32)
+
+    # Some ultralytics versions access .boxes on the results object
+    @property
+    def boxes(self):
+        return self
+
+
 class ByTracker:
     """
     Wraps ultralytics BYTETracker with the same dict-based output interface
@@ -111,15 +141,11 @@ class ByTracker:
             return self._fallback.update(detections)
 
         if not detections:
-            # Feed empty array so ByteTracker ages existing tracks
-            empty = np.empty((0, 6), dtype=np.float32)
-            self._tracker.update(empty, frame_shape, frame_shape)
+            tracks = self._tracker.update(_DetResults(np.empty((0, 6), np.float32)), None)
             return {}
 
         dets = np.array(detections, dtype=np.float32)  # [N, 6]
-        # BYTETracker expects [N, 5]: x1 y1 x2 y2 score (class handled separately)
-        byte_input = dets[:, :5]
-        tracks = self._tracker.update(byte_input, frame_shape, frame_shape)
+        tracks = self._tracker.update(_DetResults(dets), None)
 
         result: dict = {}
         for t in tracks:
