@@ -88,6 +88,12 @@ class _DetResults:
     def cls(self) -> np.ndarray:
         return self._d[:, 5] if len(self._d) else np.empty(0, np.float32)
 
+    def __getitem__(self, idx) -> "_DetResults":
+        return _DetResults(self._d[idx])
+
+    def __len__(self) -> int:
+        return len(self._d)
+
     # Some ultralytics versions access .boxes on the results object
     @property
     def boxes(self):
